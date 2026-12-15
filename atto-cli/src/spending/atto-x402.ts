@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AttoSendBlock, AttoTransaction } from '@attocash/commons-core';
 import { AttoError } from '../domain/errors.js';
-import { parseAddress } from '../network/reader.js';
+import { parseAddress } from '../domain/address.js';
 
 export type AttoPaymentNetwork = 'atto:live' | 'atto:beta' | 'atto:dev' | 'atto:local';
 
@@ -63,7 +63,7 @@ export function parseAttoExactRequirement(input: {
   const expected = new URL(`${input.apiUrl.replace(/\/+$/, '')}/${input.intentId}`);
   if (!requirement || requirement.x402Version !== 2 || !resource || typeof resourceUrl !== 'string'
     || !accepted || accepted.scheme !== 'exact' || accepted.network !== input.network
-    || accepted.amount !== input.amountRaw || accepted.asset !== 'atto'
+    || accepted.amount !== input.amountRaw || accepted.asset !== 'ATTO'
     || typeof accepted.payTo !== 'string' || !Number.isSafeInteger(accepted.maxTimeoutSeconds)
     || (accepted.maxTimeoutSeconds as number) < 1 || (accepted.maxTimeoutSeconds as number) > 3600
     || (accepted.extra !== undefined && !extra)

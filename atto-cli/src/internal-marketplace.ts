@@ -29,7 +29,8 @@ export function createInternalMarketplaceWalletApplication(options: {
   };
 }
 
-export { withMarketplaceRecoverySeed, initializeMarketplaceRecoveryWallet, type MarketplaceRecoverySource } from './storage/recovery-seed.js';
+export { withMarketplaceRecoverySeed, type MarketplaceRecoverySource } from './storage/recovery-seed.js';
+export { initializeMarketplaceRecoveryWallet } from './cli/marketplace-recovery.js';
 export { validateMarketplaceUserProofApproval, type MarketplaceUserProofApprovalRequest } from './marketplace/proof-approval.js';
 
 /** Private, terminal-only typed signer. Public CLI/MCP operations remain unchanged. */
@@ -49,7 +50,7 @@ export async function signPreauthorizedMarketplaceAttoLogin(options: {
   finally { await application.close(); }
 }
 
-export { inspectMarketplaceWalletSetup, withUnchangedMarketplaceWalletSetup, marketplacePaymentsUsable,
+export { inspectMarketplaceWalletSetup, setMarketplaceReceiveGrant, withUnchangedMarketplaceWalletSetup, marketplacePaymentsUsable,
   marketplaceSpendingPolicyBounded, validateMarketplacePaymentCap, inspectMarketplacePaymentIntent, prepareMarketplacePayments,
   type MarketplaceWalletSetupSnapshot, type MarketplacePaymentMode, type MarketplacePaymentIntent, type MarketplacePaymentPlan } from './marketplace/wallet-setup.js';
 
@@ -57,3 +58,7 @@ export { assertPrivatePermissions, assertPrivatePermissionsBatch, securePrivateP
 export { parseRelayOffer, parseDurableRelayRequest, decodePaymentHeader, relayPaymentPayload, validateRetainedRelayPayload, validateRelayOfferRefresh,
   type RelayRequest, type DurableRelayRequest, type WalletRelayRequest, type RelayTerms, type RelayRecord, type RelayOffer } from './marketplace/relay.js';
 export { parseJsonObject } from './marketplace/strict-json.js';
+
+export { inspectMarketplaceAttoReceipt, readMarketplaceAttoAccount } from './marketplace/earning-receipt.js';
+
+export { inspectReceivingStatus } from './marketplace/receiving-status.js';

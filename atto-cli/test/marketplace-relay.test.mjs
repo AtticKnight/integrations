@@ -9,7 +9,7 @@ import { AttoTransaction } from '@attocash/commons-core';
 import { fixture, gate, until } from './support/payments.mjs';
 import { offer, legacyOffer, legacyHeader, terms, legacyChallenge, paymentId } from '../../test/support/relay.mjs';
 import { derivedSigner, mnemonicSeed } from '../dist/wallet/signing.js';
-import { parseRelayOffer, decodePaymentHeader } from '../dist/marketplace/relay.js';
+import { parseRelayOffer, validateRelayOfferRefresh, decodePaymentHeader } from '../dist/marketplace/relay.js';
 const strictJsonModule=process.env.ATTO_TEST_CLI_PACKAGE_DIR
   ?pathToFileURL(join(process.env.ATTO_TEST_CLI_PACKAGE_DIR,'dist/marketplace/strict-json.js'))
   :new URL('../dist/marketplace/strict-json.js',import.meta.url);
@@ -150,7 +150,7 @@ test('ATTO durable relay retains its grant and exact wire payload across restart
 test('standard relay offers require the exact payment resource, identifier and transfer terms',()=>{
   const p=terms('ATTO','sender','seller'),request={requestId:paymentId,origin:'https://marketplace.example',audience:'marketplace',terms:p,paymentRequired:offer(p)};
   assert.doesNotThrow(()=>parseRelayOffer(request));
-  const mutations=[raw=>raw.accepts[0].amount=40,raw=>raw.accepts[0].payTo='other',raw=>raw.accepts[0].network='atto:live',
+  const mutations=[raw=>raw.accepts[0].amount=40,raw=>raw.accepts[0].payTo='other',raw=>raw.accepts[0].network='atto:live',raw=>raw.accepts[0].asset='atto',
     raw=>raw.extensions['payment-identifier'].info.required=false,raw=>raw.extensions['payment-identifier'].info.id='another-payment-id',
     raw=>delete raw.extensions['payment-identifier'],raw=>raw.extensions.unknown={info:{required:true}},
     raw=>raw.resource.url='https://elsewhere.example/v1/agent/payments/'+paymentId];
@@ -159,6 +159,17 @@ test('standard relay offers require the exact payment resource, identifier and t
   assert.throws(()=>parseRelayOffer({...request,paymentRequired:request.paymentRequired+'\n'}));
   const legacy={...request,paymentRequired:legacyOffer(p)};
   assert.throws(()=>parseRelayOffer(legacy));assert.doesNotThrow(()=>parseRelayOffer(legacy,true));
+  const withAsset=(base,asset)=>{const raw=decodePaymentHeader(base.paymentRequired);raw.accepts[0].asset=asset;return {...base,paymentRequired:Buffer.from(JSON.stringify(raw)).toString('base64')};};
+  const retainedLowerAtto=withAsset(request,'atto');
+  assert.throws(()=>parseRelayOffer(retainedLowerAtto));
+  assert.doesNotThrow(()=>parseRelayOffer(retainedLowerAtto,true));
+  assert.doesNotThrow(()=>validateRelayOfferRefresh(retainedLowerAtto,request));
+  assert.throws(()=>validateRelayOfferRefresh(request,retainedLowerAtto));
+  const xnoTerms=terms('XNO','sender','seller'),xnoRequest={requestId:paymentId,origin:'https://marketplace.example',audience:'marketplace',terms:xnoTerms,paymentRequired:offer(xnoTerms)};
+  const lowerXno=withAsset(xnoRequest,'xno');
+  assert.doesNotThrow(()=>parseRelayOffer(xnoRequest));
+  assert.throws(()=>parseRelayOffer(lowerXno));
+  assert.throws(()=>parseRelayOffer(lowerXno,true));
 });
 
 for(const hasHeader of [false,true]) test(`ATTO reopens a previous-version ${hasHeader?'authorized':'prepared'} relay and reuses its signed transaction`, async t=>{
@@ -237,4 +248,30 @@ test('concurrent ATTO prepares retain one header and use one allowance', {timeou
     assert.equal(results[0].hash,results[1].hash);assert.equal(results[0].paymentSignature,results[1].paymentSignature);
     assert.equal(app.ledger.usage().pendingRaw,'40');assert.equal(f.state.publicationAttempts.length,0);
   } finally { f.state.holdWork.release(); }
+});
+
+test('denied ATTO relay prepares leave no journal reservation and malformed inputs report INVALID_INPUT', async t => {
+  // Given an MCP wallet whose approved pool includes only account 0 and a valid relay offer targeting account 1.
+  const f = await fixture(t, ['100', '100']);
+  f.app.store.set('spending.pool', { indexes: [0], consolidate: false });
+  const app = f.open('mcp', { internalMarketplaceAuthorizeWrite: () => {} });
+  const p = { ...terms('ATTO', f.addresses[1].address, f.recipient.address), baselineFrontier: '01'.repeat(32) };
+  const unapprovedRequest = { requestId: paymentId, origin: 'https://marketplace.example', audience: 'marketplace', terms: p, index: 1, paymentRequired: offer(p) };
+
+  // When preparing a relay payment with an unapproved source index or malformed input fields.
+  await assert.rejects(app.marketplaceRelay('payment_prepare', unapprovedRequest), { code: 'POOL_APPROVAL_REQUIRED' });
+  await assert.rejects(app.marketplaceRelay('payment_prepare', { requestId: 'not-a-uuid' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(app.marketplaceRelay('payment_status', { requestId: 'not-a-uuid' }), { code: 'INVALID_INPUT' });
+
+  // A grant for this exact receiving account still cannot prepare a payment, even inside the pool.
+  await f.approve(undefined, 'read-only');
+  f.app.store.set('wallet.receiveGrants', [{ directory: f.directory, fingerprint: f.app.store.get('identity').fingerprint,
+    network: 'LOCAL', index: 1, address: f.addresses[1].address }]);
+  assert.deepEqual((await app.call('wallet_status')).receiveIndexes, [1]);
+  await assert.rejects(app.marketplaceRelay('payment_prepare', unapprovedRequest), { code: 'MCP_READ_ONLY' });
+
+  // Then no relay reservation or allowance usage is left behind in the payment journal.
+  assert.equal(app.ledger.get(paymentId), undefined);
+  assert.equal(app.ledger.journalList().items.length, 0);
+  assert.equal(app.ledger.usage().pendingRaw, '0');
 });

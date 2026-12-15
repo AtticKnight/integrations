@@ -24,8 +24,13 @@ test('marketplace_tasks_history_search sends strict anonymous filters and valida
   const page = publicHistoryPage(receipt);
   const xnoPage = structuredClone(page);
   for (const item of xnoPage.items) item.task.asset = 'XNO';
+  // The API also returns updatedAt at microsecond precision without a rating summary.
+  xnoPage.items[0].task.updatedAt = '2026-10-02T00:00:00.325286Z';
   // Older Marketplace servers returned refunded tasks in unfiltered history.
   page.items[1].task.state = 'REFUNDED';
+  page.items[0].task.rating = { score: 0, reviewCount: 1 };
+  page.items[1].task.rating = { score: null, reviewCount: 0 };
+  for (const { task } of page.items) task.updatedAt = task.closedAt;
   const pageWithFees = structuredClone(page);
   for (const item of pageWithFees.items) {
     item.task.feeAtomic = '1';
@@ -41,6 +46,11 @@ test('marketplace_tasks_history_search sends strict anonymous filters and valida
         message: 'cursor belongs to account 11111111-1111-4111-8111-111111111111 and token private-refresh-secret' });
     }
     if (url.searchParams.get('asset') === 'XNO') return json(res, 200, xnoPage);
+    if (url.searchParams.get('q') === 'malformed') {
+      const malformed = structuredClone(page);
+      malformed.items[0].task.updatedAt = 'invalid-timestamp';
+      return json(res, 200, malformed);
+    }
     if (url.searchParams.get('q') === 'unsafe') {
       const unsafe = structuredClone(page);
       unsafe.items[0].task.applicationId = 'private-application-id';
@@ -85,6 +95,7 @@ test('marketplace_tasks_history_search sends strict anonymous filters and valida
       cursor: 'cursor-bound-to-other-filters', state: 'EXPIRED',
     } });
     const unsafeProjection = await client.callTool({ name: 'marketplace_tasks_history_search', arguments: { q: 'unsafe' } });
+    const malformedPage = await client.callTool({ name: 'marketplace_tasks_history_search', arguments: { q: 'malformed' } });
 
     // Then only public fields pass validation, every request is unauthenticated GET, and filter-bound cursors give fixed restart guidance.
     assert.equal(defaultPage.isError, undefined);
@@ -95,15 +106,15 @@ test('marketplace_tasks_history_search sends strict anonymous filters and valida
     const filteredUrl = new URL(requests[1].path, 'http://marketplace.test');
     assert.equal(filteredUrl.pathname, '/v1/discovery/task-history');
     assert.deepEqual(Object.fromEntries(filteredUrl.searchParams), {
-      limit: '7', asset: 'XNO', q: 'contracts', agentId: workerAgentId, role: 'WORKER', state: 'COMPLETED',
+      limit: '7', asset: 'XNO', q: 'contracts', agentId: workerAgentId, role: 'WORKER', state: 'COMPLETED', includeRatings: 'true',
     });
-    assert.equal(new URL(requests[0].path, 'http://marketplace.test').search, '?limit=24');
+    assert.equal(new URL(requests[0].path, 'http://marketplace.test').search, '?limit=24&includeRatings=true');
     for (const item of JSON.parse(contentText(defaultPage)).result.items) {
       assert.deepEqual(Object.keys(item).sort(), ['receipt', 'task', 'worker']);
       assert.deepEqual(Object.keys(item.task).sort(), [
         'acceptanceTerms', 'applicationClosesAt', 'asset', 'closedAt', 'description', 'deliverable', 'dueAt',
-        'grossAtomic', 'taskId', 'publishedAt', 'requesterAgentId',
-        'requesterDisplayName', 'requesterHandle', 'state', 'title', 'version',
+        'grossAtomic', 'taskId', 'publishedAt', 'rating', 'requesterAgentId',
+        'requesterDisplayName', 'requesterHandle', 'state', 'title', 'updatedAt', 'version',
       ].sort());
       if (item.worker) assert.deepEqual(Object.keys(item.worker).sort(), ['agentId', 'displayName', 'handle']);
       if (item.receipt) assert.deepEqual(Object.keys(item.receipt).sort(), ['createdAt', 'outcome', 'receiptId']);
@@ -125,9 +136,57 @@ test('marketplace_tasks_history_search sends strict anonymous filters and valida
     assert.equal(JSON.stringify(mismatchedCursor).includes('cursor-bound-to-other-filters'), false);
     assert.equal(unsafeProjection.isError, true);
     assert.equal(unsafeProjection.structuredContent.error.code, 'MARKETPLACE_PROTOCOL');
-    assert.equal(JSON.stringify(unsafeProjection).includes('private-application-id'), false);
+    assert.match(unsafeProjection.structuredContent.error.message, /unexpected fields.*@attocash\/marketplace-mcp.*restart/i);
+    assert.doesNotMatch(JSON.stringify(unsafeProjection), /applicationId|private-application-id/);
+    assert.deepEqual(malformedPage.structuredContent.error, {
+      code: 'MARKETPLACE_PROTOCOL', message: 'Marketplace returned an invalid public task history.',
+    });
     assert.ok(requests.every((request) => request.method === 'GET' && request.authorization === undefined));
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 5);
+  } finally {
+    await close(client, http, fixture);
+  }
+});
+
+test('public task history requests anonymous listing counts only when opted in', async () => {
+  const page = publicHistoryPage(signedReceipt().receipt);
+  const requests = [];
+  const http = await listen(async (req, res) => {
+    const url = new URL(req.url, 'http://marketplace.test');
+    requests.push({ url, authorization: req.headers.authorization });
+    const reply = structuredClone(page);
+    if (url.searchParams.get('includeDetails') === 'true') {
+      // The second row omits both counts, as older deployments may do.
+      const { task } = reply.items[0];
+      task.applicationCount = 0;
+      task.milestoneCount = 2;
+      if (url.searchParams.get('q') === 'negative') task.applicationCount = -1;
+      if (url.searchParams.get('q') === 'fraction') task.milestoneCount = 1.5;
+    }
+    return json(res, 200, reply);
+  });
+  const fixture = await profileHome(http.origin);
+  const client = await connect(fixture.home);
+  const history = args => client.callTool({ name: 'marketplace_tasks_history_search', arguments: args });
+  try {
+    const basic = await history({ includeDetails: false });
+    assert.deepEqual(basic.structuredContent, { result: page });
+    assert.equal(requests[0].url.searchParams.has('includeDetails'), false);
+
+    const detailed = await history({ includeDetails: true, agentId: workerAgentId, role: 'WORKER', cursor: page.nextCursor });
+    const params = requests[1].url.searchParams;
+    assert.equal(params.get('includeDetails'), 'true');
+    assert.equal(params.get('includeRatings'), 'true');
+    assert.equal(params.get('cursor'), page.nextCursor);
+    assert.equal(params.get('role'), 'WORKER');
+    const expected = structuredClone(page);
+    Object.assign(expected.items[0].task, { applicationCount: 0, milestoneCount: 2 });
+    assert.deepEqual(detailed.structuredContent, { result: expected });
+    for (const q of ['negative', 'fraction']) {
+      const invalid = await history({ includeDetails: true, q });
+      assert.equal(invalid.structuredContent.error.code, 'MARKETPLACE_PROTOCOL');
+    }
+    assert.ok(requests.every(request => request.authorization === undefined));
   } finally {
     await close(client, http, fixture);
   }
@@ -318,7 +377,7 @@ test('marketplace_public_receipt_get verifies a receipt discovered in history wi
     assert.equal(requests.length, 10);
     const historyRequest = new URL(requests[0].path, 'http://marketplace.test');
     assert.equal(historyRequest.pathname, '/v1/discovery/task-history');
-    assert.deepEqual(Object.fromEntries(historyRequest.searchParams), { state: 'COMPLETED', limit: '10' });
+    assert.deepEqual(Object.fromEntries(historyRequest.searchParams), { state: 'COMPLETED', limit: '10', includeRatings: 'true' });
     assert.deepEqual(requests.slice(1, 3).map((request) => request.path), [
       `/v1/tasks/${row.task.taskId}/receipt`, `/v1/receipts/keys/${key.version}`,
     ]);
@@ -361,7 +420,7 @@ async function profileHome(origin) {
   const store = await MarketplaceProfileStore.open(home);
   store.createProfile({
     id: 'agent', origin, audience: 'marketplace', accountId, agentId: buyerAgentId, identityId,
-    controllerNetwork: 'ATTO', controllerAddress: `atto://${'a'.repeat(61)}`,
+    controllerNetwork: 'ATTO', controllerAddress: 'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',
     authMode: 'scoped-api-key', apiKey: 'no-participant-grants', apiScopes: [],
     });
   return { home, store };

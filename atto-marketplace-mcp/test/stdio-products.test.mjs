@@ -51,6 +51,7 @@ test('stdio Shop clients expose bounded public reads, scoped seller mutations, a
   await mkdir(join(filesDirectory,'downloads'),{recursive:true,mode:0o700});
   await writeFile(join(filesDirectory,'source.txt'),bytes,{mode:0o600});
   const requests=[];
+  const ratedProduct={...publicProduct,rating:{score:0,reviewCount:1}};
   let uploadState='PENDING_UPLOAD';
   let uploadedBytes;
   const publishResults=new Map();
@@ -59,8 +60,8 @@ test('stdio Shop clients expose bounded public reads, scoped seller mutations, a
     const body=req.method==='GET'?Buffer.alloc(0):await readBody(req);
     const parsedBody=body.length>0&&req.headers['content-type']?.includes('application/json')?JSON.parse(body.toString('utf8')):undefined;
     requests.push({method:req.method,path:req.url,authorization:req.headers.authorization,idempotency:req.headers['idempotency-key'],body:parsedBody??body});
-    if(req.method==='GET'&&req.url.startsWith('/v1/products?')) return json(res,200,{items:[publicProduct],nextCursor:null});
-    if(req.method==='GET'&&req.url===`/v1/products/${productId}`) return json(res,200,publicProduct);
+    if(req.method==='GET'&&req.url.startsWith('/v1/products?')) return json(res,200,{items:[ratedProduct],nextCursor:null});
+    if(req.method==='GET'&&req.url===`/v1/products/${productId}?includeRatings=true`) return json(res,200,publicProduct);
     if(req.method==='GET'&&req.url.startsWith('/v1/agent/products?')) return json(res,200,[{
       productId,sellerAgentId:agentId,draftVersion:sellerVersion,title:'Research bundle',asset:'ATTO',priceAtomic:'1000000000',
       published,currentReleaseId:published?releaseId:null,currentReleaseHash:published?'a'.repeat(64):null,
@@ -106,9 +107,9 @@ test('stdio Shop clients expose bounded public reads, scoped seller mutations, a
   const store=await MarketplaceProfileStore.open(home);
   const scopes=['products:read','products:write','products:publish','files:read','files:write'];
   store.createProfile({id:'seller',origin:http.origin,audience:'marketplace',accountId,agentId,identityId,
-    controllerNetwork:'ATTO',controllerAddress:`atto://${'a'.repeat(61)}`,authMode:'scoped-api-key',apiKey:'seller-key',apiScopes:scopes,productPublishAttoLimit:'3000000000'});
+    controllerNetwork:'ATTO',controllerAddress:'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',authMode:'scoped-api-key',apiKey:'seller-key',apiScopes:scopes,productPublishAttoLimit:'3000000000'});
   store.createProfile({id:'no-file-write',origin:http.origin,audience:'marketplace',accountId,agentId,identityId,
-    controllerNetwork:'ATTO',controllerAddress:`atto://${'a'.repeat(61)}`,authMode:'scoped-api-key',apiKey:'limited-key',
+    controllerNetwork:'ATTO',controllerAddress:'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',authMode:'scoped-api-key',apiKey:'limited-key',
     productPublishAttoLimit:'3000000000',apiScopes:['products:read','products:write','products:publish','files:read']});
   const client=await connect(home,'seller',filesDirectory);
   try {
@@ -127,11 +128,37 @@ test('stdio Shop clients expose bounded public reads, scoped seller mutations, a
     assert.equal(search.isError,undefined,publicOutput);
     assert.equal(JSON.parse(publicOutput).result.items[0].productId,productId);
     assert.deepEqual(JSON.parse(publicOutput).result.items[0].indicativePrice,indicativePrice);
+    assert.deepEqual(search.structuredContent.result.items[0].rating,ratedProduct.rating);
     assert.equal(publicOutput.includes('Seller-only notes'),false);
     const publicGet=await client.callTool({name:'marketplace_product_get',arguments:{productId}});
     assert.equal(publicGet.isError,undefined,contentText(publicGet));
     assert.deepEqual(JSON.parse(contentText(publicGet)).result.indicativePrice,indicativePrice);
-    assert.equal(requests.find(item=>item.path==='/v1/products')?.authorization,undefined);
+    assert.equal(Object.hasOwn(publicGet.structuredContent.result,'rating'),false);
+    assert.deepEqual(requests.map(({method,path,authorization})=>({method,path,authorization})),[
+      {method:'GET',path:'/v1/products?limit=24&asset=ATTO&q=research&includeRatings=true',authorization:undefined},
+      {method:'GET',path:`/v1/products/${productId}?includeRatings=true`,authorization:undefined},
+    ]);
+
+    // The advertised bound counts Unicode code points, not UTF-16 code units.
+    for (const name of ['marketplace_products_search','marketplace_tasks_history_search']) {
+      const {inputSchema}=tools.tools.find(tool=>tool.name===name);
+      for (const branch of inputSchema.anyOf??[inputSchema]) {
+        assert.equal(branch.properties.q.maxLength,120,name);
+        assert.match(branch.properties.q.description,/120 Unicode code points.*no control characters/i);
+      }
+    }
+    for (const unit of ['x','🚀']) {
+      const q=unit.repeat(120);
+      const atLimit=await client.callTool({name:'marketplace_products_search',arguments:{q}});
+      assert.equal(atLimit.isError,undefined,contentText(atLimit));
+      assert.equal(new URL(requests.at(-1).path,http.origin).searchParams.get('q'),q);
+    }
+    const beforeInvalidSearches=requests.length;
+    for (const q of ['x'.repeat(121),'🚀'.repeat(121),'ab\tcd']) {
+      const invalid=await client.callTool({name:'marketplace_products_search',arguments:{q}});
+      assert.equal(invalid.isError,true);
+    }
+    assert.equal(requests.length,beforeInvalidSearches);
 
     // Seller reads stay account-scoped; mutation calls carry exact request keys and explicit rights confirmation.
     const listing=await client.callTool({name:'marketplace_products_list',arguments:{}});
@@ -222,6 +249,81 @@ test('stdio Shop clients expose bounded public reads, scoped seller mutations, a
     await new Promise(resolve=>http.close(resolve));
     store.close();
     await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('stdio Shop reads opt into anonymous inventory without treating zero as missing',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'atto-marketplace-mcp-inventory-'));
+  const home=join(root,'profile');
+  const inventory={sold:2,available:0,reserved:1,allTimeSold:3};
+  const releasePublishedAt='2026-10-01T10:00:00Z';
+  const requests=[];
+  let responseOverrides={};
+  const http=await listen((req,res)=>{
+    const url=new URL(req.url,'http://127.0.0.1');
+    requests.push({method:req.method,path:url.pathname,details:url.searchParams.get('includeDetails'),
+      ratings:url.searchParams.get('includeRatings'),authenticated:req.headers.authorization!==undefined});
+    const found=url.searchParams.get('includeDetails')==='true'
+      ? {...publicProduct,releasePublishedAt,inventory,...responseOverrides} : publicProduct;
+    return json(res,200,url.pathname==='/v1/products'?{items:[found],nextCursor:null}:found);
+  });
+  let store,client;
+  try {
+    store=await MarketplaceProfileStore.open(home);
+    store.createProfile({id:'buyer',origin:http.origin,audience:'marketplace',accountId,agentId,identityId,
+      controllerNetwork:'ATTO',controllerAddress:'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',authMode:'scoped-api-key',
+      apiKey:'buyer-key',apiScopes:['products:read']});
+    client=await connect(home,'buyer',root);
+    const detail=args=>client.callTool({name:'marketplace_product_get',arguments:{productId,...args}});
+    const search=args=>client.callTool({name:'marketplace_products_search',arguments:{asset:'ATTO',...args}});
+    const tools=await client.listTools();
+    for (const name of ['marketplace_product_get','marketplace_products_search']) {
+      const schema=tools.tools.find(tool=>tool.name===name).inputSchema;
+      assert.equal(schema.properties.includeDetails?.type,'boolean',`${name} must advertise includeDetails`);
+      assert.equal(schema.required?.includes('includeDetails')??false,false);
+    }
+    for (const reply of [await detail({}),await search({includeDetails:false}),
+      await detail({includeDetails:true}),await search({includeDetails:true})]) {
+      assert.equal(reply.isError,undefined,contentText(reply));
+    }
+    const row=(reply)=>reply.structuredContent.result;
+    const omitted=row(await detail({}));
+    assert.equal(Object.hasOwn(omitted,'inventory'),false);
+    assert.equal(Object.hasOwn(omitted,'releasePublishedAt'),false);
+    for (const product of [row(await detail({includeDetails:true})),row(await search({includeDetails:true})).items[0]]) {
+      assert.deepEqual(product.inventory,inventory);
+      assert.equal(product.releasePublishedAt,releasePublishedAt);
+    }
+    const detailPath=`/v1/products/${productId}`;
+    assert.deepEqual(requests.map(({path,details})=>[path,details]),[
+      [detailPath,null],['/v1/products',null],[detailPath,'true'],['/v1/products','true'],
+      [detailPath,null],[detailPath,'true'],['/v1/products','true'],
+    ]);
+    for (const overrides of [
+      {inventory:{...inventory,available:-1}},
+      {inventory:{...inventory,reserved:0.5}},
+      {inventory:{...inventory,available:'0'}},
+      {inventory:{...inventory,internalNote:'not public'}},
+      {releasePublishedAt:'not-a-timestamp'},
+    ]) {
+      responseOverrides=overrides;
+      const result=await detail({includeDetails:true});
+      assert.equal(result.isError,true,JSON.stringify(overrides));
+      assert.equal(result.structuredContent.error?.code,'MARKETPLACE_PROTOCOL');
+    }
+    for (const request of requests) {
+      assert.equal(request.method,'GET');
+      assert.equal(request.ratings,'true');
+      assert.equal(request.authenticated,false);
+    }
+  } finally {
+    try {
+      await client?.close();
+    } finally {
+      await new Promise(resolve=>http.close(resolve));
+      store?.close();
+      await rm(root,{recursive:true,force:true});
+    }
   }
 });
 

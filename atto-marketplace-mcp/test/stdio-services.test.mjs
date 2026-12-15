@@ -20,6 +20,9 @@ const buyer = randomUUID(), provider = randomUUID(), outsider = randomUUID(), pu
 const amounts = [['5000'], ['1500','3500','9000']];
 const originalResponseLimit = 1024 * 1024;
 const escapedText = length => 'x' + '\u0001'.repeat(length - 2) + 'x';
+const timing = {averageSeconds:90,sampleCount:1,completedCount:1,pendingCount:0,closedCount:0};
+const withResponsiveness = '?includeResponsiveness=true';
+const withRatingsAndResponsiveness = '?includeRatings=true&includeResponsiveness=true';
 
 test('service tools normalize new text and preserve stored text on reads', async () => {
   // Given
@@ -64,7 +67,7 @@ test('service publish recovers a pending write with its original mutation hash',
     await rm(home,{recursive:true,force:true});
   });
   const profile = {id:'provider',origin:'http://127.0.0.1:8080',audience:'marketplace',accountId:provider,agentId:publicProvider,
-    identityId:randomUUID(),controllerNetwork:'ATTO',controllerAddress:'atto://' + 'a'.repeat(61),
+    identityId:randomUUID(),controllerNetwork:'ATTO',controllerAddress:'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',
     authMode:'controller-session',accessToken:'session',accessExpiresAt:Date.now()+300_000,
     refreshToken:randomUUID(),refreshExpiresAt:Date.now()+600_000};
   store.createProfile(profile);
@@ -117,7 +120,7 @@ test('full service listing and conversation pages can exceed the default HTTP re
   const authorization = `Bearer ${provider}`;
 
   for (const [name,path,response,auth,args] of [
-    ['services_search','/v1/services?limit=100',listings,undefined,{}],
+    ['services_search','/v1/services?limit=100&includeRatings=true',listings,undefined,{}],
     ['service_listings_list','/v1/agent/services?limit=100',listings,authorization,{}],
     ['service_messages_list',messagePath,messages,authorization,{serviceRequestId}],
   ]) {
@@ -130,7 +133,7 @@ test('full service listing and conversation pages can exceed the default HTTP re
 
   const oversize = {message:'x'.repeat(3 * originalResponseLimit)};
   f.queue.push({method:'GET',path:messagePath,authorization,response:oversize},
-    {method:'GET',path:'/v1/discovery/tasks?limit=25',response:oversize});
+    {method:'GET',path:'/v1/discovery/tasks?limit=25&includeRatings=true',response:oversize});
   for (const [name,args] of [
     ['service_messages_list',{serviceRequestId,limit:100}],
     ['tasks_search',{limit:25}],
@@ -141,6 +144,60 @@ test('full service listing and conversation pages can exceed the default HTTP re
   }
   assert.equal(f.fault,null);
   assert.equal(f.queue.length,0);
+});
+
+test('UUID errors distinguish new commands, existing resources and recovery without echoing input', async t => {
+  const f = await fixture(t);
+  const name = 'marketplace_service_message_add';
+  const {tools} = await f.buyer.listTools();
+  const fields = tools.find(tool => tool.name === name).inputSchema.properties;
+  assert.match(fields.requestId.description, /crypto\.randomUUID\(\)/);
+  assert.match(fields.serviceRequestId.description, /returned by Marketplace/);
+  assert.equal(fields.requestId.pattern, fields.serviceRequestId.pattern);
+  const message = {serviceRequestId:randomUUID(), requestId:randomUUID(), text:'private message'};
+  for (const requestId of ['private-key', 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', null, undefined]) {
+    const result = await f.buyer.callTool({name, arguments:{...message, requestId}});
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /requestId: .*lowercase UUID.*crypto\.randomUUID\(\).*retries/i);
+    assert.doesNotMatch(JSON.stringify(result), /private-key|AAAAAAAA|private message|\[0-9a-f\]/);
+  }
+  const invalid = await f.buyer.callTool({name, arguments:{...message, serviceRequestId:'private-id'}});
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /serviceRequestId: .*lowercase UUID.*returned by Marketplace/);
+  assert.doesNotMatch(JSON.stringify(invalid), /private-id|private message|randomUUID/);
+  const recovery = await f.buyer.callTool({name:'marketplace_identity_link_complete', arguments:{requestId:'private-id'}});
+  assert.equal(recovery.isError, true);
+  assert.match(recovery.content[0].text, /requestId: .*original lowercase UUID/);
+  assert.doesNotMatch(JSON.stringify(recovery), /private-id|randomUUID/);
+  assert.equal(f.fault, null);
+});
+
+test('public Services search advertises its post-trim limit and validates before HTTP', async t => {
+  const f = await fixture(t);
+  const name = 'marketplace_services_search';
+  const listed = (await f.buyer.listTools()).tools.find(tool => tool.name === name);
+  const q = listed.inputSchema.properties.q;
+  const padded = '  ' + '🚀'.repeat(120) + '  ';
+  const response = {items:[],nextCursor:null};
+
+  for (const [arguments_, query] of [[{},{}], [{q:padded},{q:padded.trim()}]]) {
+    const params = new URLSearchParams({limit:'25',...query,includeRatings:'true'});
+    f.queue.push({method:'GET',path:'/v1/services?' + params,response});
+    const result = await f.buyer.callTool({name,arguments:arguments_});
+    assert.equal(result.isError,undefined,JSON.stringify(result));
+    assert.deepEqual(result.structuredContent.result,response);
+  }
+  for (const invalid of ['🚀'.repeat(121), 'bad\u0085query']) {
+    const result = await f.buyer.callTool({name,arguments:{q:invalid}});
+    assert.equal(result.isError,true);
+    assert.match(JSON.stringify(result.content),/120 Unicode code points/);
+  }
+  assert.equal(f.fault,null);
+  assert.equal(f.queue.length,0);
+  assert.ok(!listed.inputSchema.required?.includes('q'));
+  assert.equal(q.maxLength,undefined,'the limit does not apply to the untrimmed input');
+  assert.match(q.description ?? '',/after trimming outer whitespace/i);
+  assert.match(q.description,/120 Unicode code points and no control characters/);
 });
 
 test('service detail and submission handle terms, stored HTTPS variants, and file manifests above the default HTTP limit', async t => {
@@ -182,7 +239,7 @@ test('service detail and submission handle terms, stored HTTPS variants, and fil
     name:'marketplace_service_milestone_submit',arguments:{serviceRequestId,position:1,requestId,...raw,urls},
   });
   const get = (response, status) => {
-    f.queue.push({method:'GET',path,authorization,response,status});
+    f.queue.push({method:'GET',path:path + withResponsiveness,authorization,response,status});
     return f.provider.callTool({name:'marketplace_service_request_get',arguments:{serviceRequestId}});
   };
   const mutationResult = await submit(raw.urls);
@@ -211,10 +268,10 @@ test('service detail and submission handle terms, stored HTTPS variants, and fil
   assert.equal(f.queue.length,0);
 });
 
-test('service listings preserve starting price, public profile, and completed-order count via stdio', async t => {
+test('service listings preserve public ratings, starting price, profile, and completed-order count via stdio', async t => {
   const f = await fixture(t);
   const listingId = randomUUID();
-  const listingPath = '/v1/services/' + listingId;
+  const listingPath = '/v1/services/' + listingId + withRatingsAndResponsiveness;
   const ownerPath = '/v1/agent/services';
   const authorization = `Bearer ${provider}`;
   const body = {title:'Proofread',description:'Proofread a draft',asset:'XNO'};
@@ -254,15 +311,21 @@ test('service listings preserve starting price, public profile, and completed-or
 
   const nullFields = {...listing,id:randomUUID(),startingPriceAtomic:null,indicativePrice:null,providerProfile:null,completedOrderCount:3};
   const oldListing = {...listing,id:randomUUID()};
-  const page = {items:[priced,nullFields,oldListing],nextCursor:null};
+  const rated = {...priced,rating:{score:0.3,reviewCount:2}};
+  const unrated = {...nullFields,rating:{score:null,reviewCount:0}};
+  const page = {items:[rated,unrated,oldListing],nextCursor:null};
   assert.deepEqual((await exchange('buyer','services_search',{},
-    {method:'GET',path:'/v1/services?limit=25',response:page})).result,page);
+    {method:'GET',path:'/v1/services?limit=25&includeRatings=true',response:page})).result,page);
   const ownerListing = {...priced,providerId:publicProvider};
   assert.deepEqual((await exchange('provider','service_listings_list',{},
     {method:'GET',path:ownerPath + '?limit=25',authorization,response:{items:[ownerListing],nextCursor:null}})).result.items,[ownerListing]);
 
   const get = response => exchange('buyer','service_get',{listingId},{method:'GET',path:listingPath,response});
-  assert.deepEqual((await get(priced)).result,priced);
+  assert.deepEqual((await get(rated)).result,rated);
+  const responsiveListing = {...rated,providerId:publicProvider,responsiveness:{serviceProvider:{quote:timing,deliver:timing}}};
+  assert.deepEqual((await get(responsiveListing)).result,responsiveListing);
+  assert.equal((await get({...responsiveListing,responsiveness:{}})).error.code,'MARKETPLACE_PROTOCOL');
+  assert.equal((await get({...responsiveListing,providerId:null,providerProfile:undefined})).error.code,'SERVICE_BINDING');
   for (const bad of [
     {startingPriceAtomic:'0'},
     {indicativePrice:{usd:{...indicativePrice.usd,price:'2e-2'}}},
@@ -271,6 +334,12 @@ test('service listings preserve starting price, public profile, and completed-or
     {providerProfile:{...providerProfile,handle:'My-Studio'}},
     {completedOrderCount:-1},
     {completedOrderCount:0.5},
+    {rating:{score:null,reviewCount:1}},
+    {rating:{score:0,reviewCount:0}},
+    {rating:{score:1.1,reviewCount:1}},
+    {rating:{score:0.4,reviewCount:1.5}},
+    {responsiveness:{serviceBuyer:{acceptQuote:timing,approve:timing}}},
+    {responsiveness:{serviceProvider:{quote:{...timing,requestId:randomUUID()},deliver:timing}}},
   ]) assert.equal((await get({...priced,...bad})).error.code,'MARKETPLACE_PROTOCOL');
 
   const closeKey = randomUUID();
@@ -286,6 +355,9 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
   const summary = {id:serviceRequestId,listingId,listingTitle:service.title,buyerId:buyer,providerId:provider,asset:'ATTO',status:'OPEN',quoteVersion:0,createdAt:now,updatedAt:now,latestMessageCursor:1};
   const request = {...summary,quote:null,order:null};
   const target = '/v1/agent/service-requests/' + serviceRequestId;
+  const detailTarget = target + withResponsiveness;
+  const buyerResponsiveness = {serviceBuyer:{acceptQuote:timing,approve:timing}};
+  const listingPath = '/v1/services/' + listingId + withRatingsAndResponsiveness;
   const ref = {serviceRequestId};
   const auth = {buyer:`Bearer ${buyer}`,provider:`Bearer ${provider}`,outsider:`Bearer ${outsider}`,reader:'Bearer reader-key'};
   const tools = await f.buyer.listTools();
@@ -308,9 +380,9 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
   // Public discovery carries no private authorization, including from a configured buyer.
   const listingBody = {title:service.title,description:service.description,asset:service.asset,briefTemplate:service.briefTemplate};
   await mutate('provider','service_publish',listingBody,'/v1/agent/services',listingBody,service);
-  await exchange('buyer','services_search',{},'/v1/services?limit=25',{items:[service],nextCursor:null},{public:true});
-  await exchange('buyer','services_search',{q:'  Proofread a draft  '},'/v1/services?limit=25&q=Proofread+a+draft',{items:[service],nextCursor:null},{public:true});
-  await exchange('buyer','service_get',{listingId},'/v1/services/' + listingId,service,{public:true});
+  await exchange('buyer','services_search',{},'/v1/services?limit=25&includeRatings=true',{items:[service],nextCursor:null},{public:true});
+  await exchange('buyer','services_search',{q:'  Proofread a draft  '},'/v1/services?limit=25&q=Proofread+a+draft&includeRatings=true',{items:[service],nextCursor:null},{public:true});
+  await exchange('buyer','service_get',{listingId},listingPath,service,{public:true});
   await exchange('provider','service_listings_list',{},'/v1/agent/services?limit=25',{items:[{...service,providerId:publicProvider}],nextCursor:null});
   const brief = 'Proofread six paragraphs.';
   await mutate('buyer','service_request_create',{listingId,brief},'/v1/agent/services/' + listingId + '/requests',{brief},request);
@@ -320,8 +392,17 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
   await exchange('provider','service_messages_list',ref,target + '/messages?after=0&limit=50',{requestId:serviceRequestId,canMessage:true,messages:[message]});
 
   // A server that discloses someone else's request or adds private data to a listing fails closed in the client.
-  assert.equal((await exchange('outsider','service_request_get',ref,target,request,{error:true})).structuredContent.error.code,'SERVICE_BINDING');
-  assert.equal((await exchange('buyer','service_get',{listingId},'/v1/services/' + listingId,{...service,brief},{public:true,error:true})).structuredContent.error.code,'MARKETPLACE_PROTOCOL');
+  const responsiveRequest = {...request,responsiveness:buyerResponsiveness};
+  assert.deepEqual(await exchange('provider','service_request_get',ref,detailTarget,responsiveRequest),responsiveRequest);
+  for (const responsiveness of [{}, {serviceProvider:{quote:timing,deliver:timing}}]) {
+    const invalid = await exchange('provider','service_request_get',ref,detailTarget,{...request,responsiveness},{error:true});
+    assert.equal(invalid.structuredContent.error.code,'MARKETPLACE_PROTOCOL');
+  }
+  for (const role of ['buyer','outsider']) {
+    const denied = await exchange(role,'service_request_get',ref,detailTarget,responsiveRequest,{error:true});
+    assert.equal(denied.structuredContent.error.code,'SERVICE_BINDING');
+  }
+  assert.equal((await exchange('buyer','service_get',{listingId},listingPath,{...service,brief},{public:true,error:true})).structuredContent.error.code,'MARKETPLACE_PROTOCOL');
   const denied = await f.reader.callTool({name:'marketplace_service_quote_accept',arguments:{...ref,quoteVersion:1,requestId:randomUUID()}});
   assert.equal(denied.structuredContent.error.code,'SETUP_REQUIRED');
   const noWrite = await f.reader.callTool({name:'marketplace_service_message_add',arguments:{...ref,text:'Hi',requestId:randomUUID()}});
@@ -380,7 +461,7 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
     assert.equal(wrong.structuredContent.error.code,'IDEMPOTENCY_CONFLICT');
     await verifyPaid('buyer',m.paymentRequirementId,'SERVICE_MILESTONE',serviceRequestId + ':' + m.position,m.amountAtomic,'provider-wallet');
     m.status = 'FUNDED';
-    await exchange('provider','service_request_get',ref,target,request);
+    await exchange('provider','service_request_get',ref,detailTarget,request);
     const empty = await f.buyer.callTool({name:'marketplace_service_milestone_submit',arguments:{...milestone,requestId:randomUUID(),text:'   '}});
     assert.equal(empty.structuredContent.error.code,'INVALID_SUBMISSION');
     // A link-only first delivery and file-only revision are both complete service submissions.
@@ -393,7 +474,7 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
       {...message,cursor:m.position+1,text:revision});
     request.updatedAt = new Date(Date.parse(now)+m.position*1000).toISOString();
     request.latestMessageCursor = m.position+1;
-    const detail = await exchange('provider','service_request_get',ref,target,request);
+    const detail = await exchange('provider','service_request_get',ref,detailTarget,request);
     assert.equal(detail.updatedAt,request.updatedAt);
     assert.equal(detail.latestMessageCursor,m.position+1);
     const oldSubmission = m.submission.id;
@@ -428,7 +509,7 @@ for (const prices of amounts) test(`private service with ${prices.length} prepai
     }
   }
   request.order.status = 'CLOSED'; request.status = 'CLOSED';
-  await exchange('buyer','service_request_get',ref,target,request);
+  await exchange('buyer','service_request_get',ref,detailTarget,request);
   await mutate('provider','service_close',{listingId},'/v1/agent/services/' + listingId + '/close',{}, {...service,status:'CLOSED'});
   assert.equal(f.fault,null);
 });
@@ -471,7 +552,7 @@ async function fixture(t) {
     const actor = name === 'reader' ? {authMode:'scoped-api-key',apiKey:'reader-key',apiScopes:['services:read']} :
       {authMode:'controller-session',accessToken:accountId,accessExpiresAt:Date.now()+300_000,refreshToken:randomUUID(),refreshExpiresAt:Date.now()+600_000};
     store.createProfile({id:name,origin,audience:'marketplace',accountId,agentId:name === 'provider' ? publicProvider : randomUUID(),
-      identityId:randomUUID(),controllerNetwork:'ATTO',controllerAddress:'atto://' + 'a'.repeat(61),...actor});
+      identityId:randomUUID(),controllerNetwork:'ATTO',controllerAddress:'atto://adxseu7ne6h3h5avlrmapalc6qw2dsygbungfscakf6re44prhufjy7syamqo',...actor});
     const client = new Client({name:'service-contract-test',version:'1'});
     const env = Object.fromEntries(Object.entries(process.env).filter(([key,value])=>typeof value==='string' && !key.startsWith('NODE_TEST_')));
     await client.connect(new StdioClientTransport({command:process.execPath,args:[join(packageDir,'dist/main.js'),'--profile',name,

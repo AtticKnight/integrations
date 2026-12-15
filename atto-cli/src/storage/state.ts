@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AttoError } from '../domain/errors.js';
 import { createHash } from 'node:crypto';
+import { assertPrivateDatabases } from './private-permissions.js';
 
 function ensureDatabaseFile(path: string): void {
   // Closing any raw descriptor for an existing SQLite file drops this process's
@@ -18,6 +19,61 @@ export function defaultDataDirectory(): string {
   if (process.platform === 'win32') return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Atto MCP');
   if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Atto MCP');
   return join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'atto-mcp');
+}
+
+export const STATE_SCHEMA_VERSION = 2;
+
+export interface ReadOnlyState {
+  readonly userVersion: number;
+  hasSettingsTable(): boolean;
+  get<T>(key: string, maxChars?: number): T | undefined;
+  pendingSendCount(): number;
+  close(): void;
+}
+
+/** Read-only snapshot access owned by StateStore without initialization, migration, or chmod. */
+export function openReadOnlyState(directory: string, options: {
+  busyTimeoutMs?: number;
+  beginTransaction?: boolean;
+  holdLifecycleLease?: boolean;
+} = {}): ReadOnlyState {
+  const root = resolve(directory);
+  const lifecycle = options.holdLifecycleLease
+    ? new DatabaseSync(join(root, 'lifecycle.sqlite'), { readOnly: true })
+    : undefined;
+  let state: DatabaseSync | undefined;
+  try {
+    if (lifecycle) lifecycle.exec('PRAGMA busy_timeout = 0; BEGIN; SELECT COUNT(*) FROM lease;');
+    state = new DatabaseSync(join(root, 'state.sqlite'), { readOnly: true });
+    if (options.busyTimeoutMs !== undefined) state.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs};`);
+    if (options.beginTransaction) state.exec('BEGIN;');
+    const userVersion = Number(state.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    const db = state;
+    return {
+      userVersion,
+      hasSettingsTable(): boolean {
+        return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'settings'").get());
+      },
+      get<T>(key: string, maxChars?: number): T | undefined {
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+        if (!row) return undefined;
+        if (typeof row.value !== 'string' || (maxChars !== undefined && row.value.length > maxChars)) {
+          throw new Error('Invalid state value');
+        }
+        return JSON.parse(row.value) as T;
+      },
+      pendingSendCount(): number {
+        const row = db.prepare("SELECT COUNT(*) AS count FROM settings, json_each(settings.value) WHERE settings.key = 'spending.records' AND json_extract(json_each.value, '$.status') IN ('reserved', 'signed', 'unknown')").get();
+        return Number(row?.count ?? 0);
+      },
+      close(): void {
+        try { db.close(); } finally { lifecycle?.close(); }
+      },
+    };
+  } catch (error) {
+    try { state?.close(); } finally { lifecycle?.close(); }
+    throw error;
+  }
 }
 
 /** Public wallet state only. Recovery material belongs exclusively in SecretStore. */
@@ -222,6 +278,40 @@ export class StateStore {
     };
   }
 
+  /** Acquire locks for an arbitrary number of wallet accounts in sorted order. */
+  tryAllAccountLocks(indexes: readonly number[]): (() => void) | undefined {
+    if (this.closed) throw new AttoError('STATE_CLOSED', 'The wallet state is closed.');
+    const unique = [...new Set(indexes)].sort((left, right) => left - right);
+    const releases: Array<() => void> = [];
+    const releaseAll = () => {
+      let failure: unknown;
+      for (const release of releases.reverse()) {
+        try { release(); } catch (error) { failure ??= error; }
+      }
+      releases.length = 0;
+      if (failure) throw failure;
+    };
+    try {
+      for (let offset = 0; offset < unique.length; offset += 100) {
+        const release = this.tryAccountLocks(unique.slice(offset, offset + 100));
+        if (!release) {
+          releaseAll();
+          return undefined;
+        }
+        releases.push(release);
+      }
+    } catch (error) {
+      releaseAll();
+      throw error;
+    }
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      releaseAll();
+    };
+  }
+
   /** Acquire account locks first; short wallet reservations may run inside fn.
    * Closing the connection (including process death) releases every lock. */
   async withAccountLocks<T>(indexes: readonly number[], fn: () => Promise<T>): Promise<T> {
@@ -238,9 +328,9 @@ export class StateStore {
 
   /** A process lifetime lock.  Unlike the wallet mutation lock this has no
    * bearing on ordinary commands, and SQLite releases it if the owner dies. */
-  tryProcessLock(name: string): (() => void) | undefined {
+  tryProcessLock(name: string, mode: 'immediate' | 'exclusive' = 'immediate'): (() => void) | undefined {
     if (!/^[a-z0-9-]{1,64}$/i.test(name)) throw new AttoError('INVALID_LOCK', 'Invalid process lock name.');
-    return this.tryAuxiliaryLock('process-locks', name);
+    return this.tryAuxiliaryLock('process-locks', name, mode);
   }
 
   /** Computation locks never share the wallet/account mutation databases. */
@@ -248,20 +338,14 @@ export class StateStore {
     return this.tryAuxiliaryLock('work-locks', createHash('sha256').update(target).digest('hex'));
   }
 
-  private tryAuxiliaryLock(folder: string, name: string): (() => void) | undefined {
+  private tryAuxiliaryLock(folder: string, name: string, mode: 'immediate' | 'exclusive' = 'immediate'): (() => void) | undefined {
     this.requireOpen();
     const directory = join(this.directory, folder);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const file = join(directory, `${name}.sqlite`);
     ensureDatabaseFile(file);
-    const connection = new DatabaseSync(file);
-    try { connection.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;'); }
-    catch (error) {
-      connection.close();
-      const code = (error as { errcode?: number }).errcode;
-      if (code === 5 || code === 6) return undefined;
-      throw error;
-    }
+    const connection = tryLockFile(file, mode);
+    if (!connection) return undefined;
     this.auxiliaryLocks++;
     let held = true;
     return () => {
@@ -279,4 +363,33 @@ export class StateStore {
     this.lifecycle.close();
     this.closed = true;
   }
+}
+
+function tryLockFile(file: string, mode: 'immediate' | 'exclusive'): DatabaseSync | undefined {
+  const connection = new DatabaseSync(file);
+  // A new receiver may briefly overlap a read-only status query during startup.
+  try { connection.exec(mode === 'exclusive'
+    ? 'PRAGMA busy_timeout = 1000; BEGIN EXCLUSIVE;'
+    : 'PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;'); }
+  catch (error) {
+    connection.close();
+    const code = (error as { errcode?: number }).errcode;
+    if (code === 5 || code === 6) return undefined;
+    throw error;
+  }
+  return connection;
+}
+
+/** A reserved lock held by an older receiver is indistinguishable from an idle file to readers. */
+export function inspectReceiverLease(directory: string): true | undefined {
+  const locks = join(directory, 'process-locks');
+  const name = 'receive-daemon.sqlite';
+  try {
+    assertPrivateDatabases(locks, name);
+    const connection = new DatabaseSync(join(locks, name), { readOnly: true });
+    try { connection.prepare('SELECT count(*) FROM sqlite_schema').get(); }
+    catch (error) {
+      if ((error as { errcode?: number }).errcode === 5) return true;
+    } finally { connection.close(); }
+  } catch { /* Missing, unsafe or unreadable lease files cannot establish liveness. */ }
 }

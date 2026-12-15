@@ -1,7 +1,8 @@
 import { nanoWorkResult } from './nano-work.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { isProductionMarketplace } from './defaults.js';
+import { parseIsoDateMillis } from './marketplace-validation.js';
 import { MarketplaceProfileStore, ProfileError, requireSession, type MarketplaceProfile } from './profile-store.js';
 
 const NANO_WORK_PATH = '/v1/agent/wallets/xno/work';
@@ -27,6 +28,7 @@ export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   auth?: 'required' | 'none' | 'live-controller' | 'controller-session';
   signal?: AbortSignal;
+  timeoutMs?: number;
   requiredBrowserGrant?: string;
   allowStatus?: number[];
   responseLimitBytes?: number | undefined;
@@ -49,7 +51,7 @@ export class MarketplaceApiClient {
   constructor(private readonly profiles: MarketplaceProfileStore, private readonly profileId: string) {}
 
   async request(path: string, options: RequestOptions = {}): Promise<ApiResponse> {
-    const response = await this.fetchResponse(this.profiles.getProfile(this.profileId), path, options, REQUEST_TIMEOUT_MS);
+    const response = await this.fetchResponse(this.profiles.getProfile(this.profileId), path, options);
     if (response.status === 202 && !options.allowStatus?.includes(202)) throw new MarketplaceApiError('MARKETPLACE_PROTOCOL', 'Unexpected asynchronous response. Preserve the original request ID and retry its exact request.');
     return response;
   }
@@ -60,10 +62,32 @@ export class MarketplaceApiClient {
       throw new MarketplaceApiError('MARKETPLACE_ORIGIN', 'Nano work requires the live Marketplace profile.');
     }
     const response = await this.fetchResponse(profile, NANO_WORK_PATH,
-      {method:'POST', body:{hash, difficulty}, allowStatus:[200]}, 90_000);
+      {method:'POST', body:{hash, difficulty}, allowStatus:[200], timeoutMs:90_000});
     const result = nanoWorkResult.safeParse(response.json);
     if (!result.success) throw new MarketplaceApiError('NANO_WORK_INVALID', 'Marketplace returned an invalid work nonce. ' + retryNanoWork);
     return result.data.work;
+  }
+
+  async openEventStream(subscription: {origin: string; accountId?: string; types: string},
+    cursor: string | undefined, signal: AbortSignal): Promise<Response> {
+    const headers: Record<string, string> = {accept: 'text/event-stream'};
+    if (subscription.accountId) {
+      const profile = this.profiles.getProfile(this.profileId);
+      if (profile.origin !== subscription.origin || profile.accountId !== subscription.accountId) {
+        throw new ProfileError('PROFILE_CHANGED', 'The selected listener profile changed. Restart with the intended profile.');
+      }
+      headers.authorization = `Bearer ${await this.authorization(profile)}`;
+    }
+    const path = subscription.accountId ? '/v1/agent/events' : '/v1/discovery/events';
+    const url = new URL(apiUrl(subscription.origin, path));
+    url.searchParams.set('types', subscription.types);
+    if (cursor !== undefined) headers['last-event-id'] = cursor;
+    // Never follow redirects with a profile credential. Read only status codes on errors.
+    try {
+      return await fetch(url, { headers, redirect: 'manual', signal });
+    } catch {
+      throw new MarketplaceApiError('MARKETPLACE_UNAVAILABLE', 'The Marketplace event stream could not be reached.');
+    }
   }
 
   /** Stream a bounded private file through the pinned profile and normal auth refresh path. */
@@ -109,8 +133,7 @@ export class MarketplaceApiClient {
     return response;
   }
 
-  private async fetchResponse(profile: MarketplaceProfile, path: string, options: RequestOptions,
-    timeoutMs: number): Promise<ApiResponse> {
+  private async fetchResponse(profile: MarketplaceProfile, path: string, options: RequestOptions): Promise<ApiResponse> {
     if (options.auth === 'live-controller') requireLiveController(profile);
     if (options.auth === 'controller-session') requireSession(profile);
     const url = new URL(apiUrl(profile.origin, path));
@@ -130,7 +153,7 @@ export class MarketplaceApiClient {
 
     let response: Response;
     try {
-      const timeout = AbortSignal.timeout(Math.max(1, timeoutMs));
+      const timeout = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       response = await fetch(url, {
         method: options.method ?? 'GET',
         headers,
@@ -169,13 +192,17 @@ export class MarketplaceApiClient {
     let json: unknown = null;
     if (text.length > 0) {
       try { json = JSON.parse(text); }
-      catch { throw new MarketplaceApiError('MARKETPLACE_PROTOCOL', 'Marketplace returned a response that was not valid JSON.'); }
+      catch { throw new MarketplaceApiError('MARKETPLACE_PROTOCOL', 'Marketplace returned a response that was not valid JSON.', response.status); }
     }
     if (!(options.allowStatus ?? [200, 201, 202, 204]).includes(response.status)) {
       const signerError = signerApiError(response.status, json);
       if (signerError) throw signerError;
       const productError = productApiError(response.status, json);
       if (productError) throw productError;
+      if (response.status === 503) {
+        const preparationError = paymentPreparationError(json, response.headers.get('retry-after'));
+        if (preparationError) throw preparationError;
+      }
       if (response.status === 401 || response.status === 403) {
         throw new MarketplaceApiError('AUTHORIZATION_DENIED', `Marketplace denied this operation (HTTP ${response.status}). This profile will not switch credentials or gain authority automatically.`, response.status);
       }
@@ -315,6 +342,21 @@ function productApiError(status: number, value: unknown): MarketplaceApiError | 
   return undefined;
 }
 
+function paymentPreparationError(value: unknown, retryAfter: string | null): MarketplaceApiError | undefined {
+  const response = objectRecord(value);
+  const code = response?.error;
+  if (code !== 'payment_preparation_timeout' && code !== 'payment_preparation_unavailable') return undefined;
+  const asset = objectRecord(response?.details)?.asset;
+  if (asset !== 'ATTO' && asset !== 'XNO') return undefined;
+
+  const service = asset === 'XNO' ? 'The Nano RPC' : 'The ATTO node';
+  const failure = code === 'payment_preparation_timeout' ? 'timed out' : 'is temporarily unavailable';
+  const wait = retryAfter && /^[1-9][0-9]{0,3}$/.test(retryAfter) ? `Wait ${retryAfter} seconds` : 'Wait briefly';
+  return new MarketplaceApiError(code.toUpperCase(),
+    `${service} ${failure} during payment preparation. ${wait}, then retry with the same requestId and unchanged arguments.`,
+    503, { serverCode: code, asset, recovery: { action: 'retry', reuseRequestId: true } });
+}
+
 function isTaskPublishPath(pathname: string): boolean {
   return /^\/v1\/agent\/tasks\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/publish$/.test(pathname);
 }
@@ -403,17 +445,18 @@ function missingProfilePublicationFields(value: unknown): Array<'handle' | 'disp
   return supported.filter(field => Object.hasOwn(details, field));
 }
 
-export function newRequestId(): string { return randomUUID(); }
-
-async function readBounded(response: Response, overflowError?: MarketplaceApiError,
-  limitBytes = RESPONSE_LIMIT_BYTES): Promise<string> {
+export async function readBounded(response: Response, overflowError?: MarketplaceApiError,
+  limitBytes = RESPONSE_LIMIT_BYTES, interruptedError?: MarketplaceApiError): Promise<string> {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try { chunk = await reader.read(); }
+      catch (error) { throw interruptedError ?? error; }
+      const { done, value } = chunk;
       if (done) break;
       size += value.byteLength;
       if (size > limitBytes) {
@@ -435,19 +478,13 @@ function parseRotatedTokens(input: unknown): { accessToken: string; accessExpire
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('bad refresh');
   const value = input as Record<string, unknown>;
   const token = (raw: unknown): raw is string => typeof raw === 'string' && raw.length >= 16 && raw.length <= TOKEN_LIMIT && !/[\r\n\0]/.test(raw);
-  const accessExpiresAt = dateMillis(value.accessExpiresAt);
-  const refreshExpiresAt = dateMillis(value.refreshExpiresAt);
+  const badDate = (): never => { throw new Error('bad date'); };
+  const accessExpiresAt = parseIsoDateMillis(value.accessExpiresAt, badDate);
+  const refreshExpiresAt = parseIsoDateMillis(value.refreshExpiresAt, badDate);
   if (!token(value.accessToken) || !token(value.refreshToken) || accessExpiresAt <= Date.now() || refreshExpiresAt < accessExpiresAt) {
     throw new Error('bad refresh');
   }
   return { accessToken: value.accessToken, accessExpiresAt, refreshToken: value.refreshToken, refreshExpiresAt };
-}
-
-function dateMillis(value: unknown): number {
-  if (typeof value !== 'string') throw new Error('bad date');
-  const timestamp = Date.parse(value);
-  if (!Number.isSafeInteger(timestamp) || timestamp <= 0) throw new Error('bad date');
-  return timestamp;
 }
 
 export function requireLiveController(profile: MarketplaceProfile): void {
