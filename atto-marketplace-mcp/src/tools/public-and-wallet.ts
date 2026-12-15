@@ -104,6 +104,7 @@ export function registerPublicAndWalletTools(context: ToolContext): void {
 
   register('marketplace_tasks_search', 'Search public Marketplace tasks by text and exact asset. By default, q requires all words in any order. Use OR for alternatives and omit cursor when changing q. If no tasks match, try one word. Returns open tasks by default and includes the deliverable quality rating when available.', {
     limit: pageLimit, cursor: z.string().max(512).optional(), asset: asset.optional(), q: catalogQuery.optional(),
+    includeDetails: z.boolean().optional().describe('Include applicationCount (including withdrawn applications) and milestoneCount on each public task.'),
     includeInProgress: z.boolean().optional().describe('Also return tasks already in progress, as on the public Tasks page. Only open tasks accept applications.'),
   }, async args => parseMarketplaceDto(publicTasksPage,
     (await api.request('/v1/discovery/tasks', {
